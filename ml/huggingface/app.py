@@ -58,11 +58,13 @@ def analyse(payload):
     for box, score in zip(boxes, scores):
         x1, y1, x2, y2 = box
         cx, cy = (x1 + x2) / 2 / width * 100, (y1 + y2) / 2 / height * 100
+        nx1, ny1 = x1 / width * 100, y1 / height * 100
+        nx2, ny2 = x2 / width * 100, y2 / height * 100
         detections.append({
-            "cx": cx, "cy": cy, "nx1": x1 / width * 100, "ny1": y1 / height * 100,
-            "nx2": x2 / width * 100, "ny2": y2 / height * 100, "conf": score,
-            "inside": boundary["x1"] <= cx <= boundary["x2"]
-                      and boundary["y1"] <= cy <= boundary["y2"],
+            "cx": cx, "cy": cy, "nx1": nx1, "ny1": ny1,
+            "nx2": nx2, "ny2": ny2, "conf": score,
+            "inside": nx2 >= boundary["x1"] and nx1 <= boundary["x2"]
+                      and ny2 >= boundary["y1"] and ny1 <= boundary["y2"],
         })
     key = (session, member, seat)
     with lock:

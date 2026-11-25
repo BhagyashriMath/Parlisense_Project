@@ -36,12 +36,13 @@ interface MemberSelfCameraProps {
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 const FRAME_INTERVAL_MS   = 350;    // capture + send interval
-const ENCODE_W            = 320;    // JPEG encode width  (saves bandwidth)
-const ENCODE_H            = 180;    // JPEG encode height
+const ENCODE_W            = 320;    // 1:1 square encode width matching visible crop
+const ENCODE_H            = 320;    // 1:1 square encode height
 const ENCODE_QUALITY      = 0.65;   // JPEG quality
 
-// Boundary box sent to Python (0-100 normalised %)
-const BOUNDARY = { x1: 10, y1: 5, x2: 90, y2: 95 };
+// Boundary box sent to Python (0-100 normalised % inside the 1:1 visible crop)
+// Bottom kept at 84% so the entire box sits cleanly above the identity bar.
+const BOUNDARY = { x1: 10, y1: 5, x2: 90, y2: 84 };
 
 // Audio alert repeat intervals
 // MISSING  : fires ONCE per episode (one-shot per disappearance).
@@ -128,6 +129,7 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
   const lastReportAt        = useRef<number>(0);
   const missingAlertFired   = useRef<boolean>(false); // tracks one-shot per episode
   const violationActive     = useRef<boolean>(false);
+  const inFlightRef         = useRef<boolean>(false); // prevents overlapping frame requests
 
   // UI state
   const [cameraActive,   setCameraActive]   = useState(false);
@@ -201,14 +203,21 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
   const runYolo = useCallback(async () => {
     const video   = videoRef.current;
     const capture = captureRef.current;
-    if (!video || !capture || video.readyState < 2) return;
+    if (!video || !capture || video.readyState < 2 || inFlightRef.current) return;
 
-    // Capture frame into hidden canvas and encode to JPEG
+    // Capture the exact center 1:1 square crop shown by <video className="object-cover">
+    // so YOLO coordinates, canvas box, and visible video match 1:1.
     const ctx = capture.getContext("2d");
     if (!ctx) return;
-    ctx.drawImage(video, 0, 0, ENCODE_W, ENCODE_H);
+    const vw = video.videoWidth || ENCODE_W;
+    const vh = video.videoHeight || ENCODE_H;
+    const sSize = Math.min(vw, vh);
+    const sx = (vw - sSize) / 2;
+    const sy = (vh - sSize) / 2;
+    ctx.drawImage(video, sx, sy, sSize, sSize, 0, 0, ENCODE_W, ENCODE_H);
     const b64 = capture.toDataURL("image/jpeg", ENCODE_QUALITY);
 
+    inFlightRef.current = true;
     let result: YoloResult;
     try {
       const res = await sendVisionFrame({
@@ -227,6 +236,8 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
       result = res as unknown as YoloResult;
     } catch (_) {
       return; // network error — keep last state
+    } finally {
+      inFlightRef.current = false;
     }
 
     setYolo(result);
@@ -243,6 +254,7 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
           "Please return to your seat and face the camera."
         );
       }
+      violationActive.current = true;
       reportServer("MEMBER_ABSENT", 0.95);
       lastBoundaryAlertAt.current = 0;
 
@@ -318,13 +330,25 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
       ctx.strokeRect(bx, by, bW, bH);
       ctx.setLineDash([]);
 
-      // Zone label chip
+      // Zone label chip (draw inside top-left if near top edge so never clipped)
+      const chipY = by >= 16 ? by - 14 : by + 2;
       ctx.fillStyle = isViol ? "rgba(239,68,68,0.85)" : "rgba(56,189,248,0.75)";
-      ctx.fillRect(bx, by - 14, 94, 14);
+      ctx.fillRect(bx, chipY, 102, 14);
       ctx.fillStyle = "#fff";
       ctx.font      = "bold 8px monospace";
       ctx.textAlign = "left";
-      ctx.fillText("DESIGNATED ZONE", bx + 3, by - 3);
+      ctx.fillText("SEATING BOUNDARY", bx + 4, chipY + 10);
+
+      // Boundary corner brackets
+      const bcl = 12;
+      ctx.strokeStyle = isViol || isMiss ? "#ef4444" : "#38bdf8";
+      ctx.lineWidth   = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(bx,        by + bcl); ctx.lineTo(bx,        by);      ctx.lineTo(bx + bcl, by);
+      ctx.moveTo(bx+bW-bcl, by);       ctx.lineTo(bx + bW,   by);      ctx.lineTo(bx + bW,  by + bcl);
+      ctx.moveTo(bx,        by+bH-bcl);ctx.lineTo(bx,        by + bH); ctx.lineTo(bx + bcl, by + bH);
+      ctx.moveTo(bx+bW-bcl, by + bH);  ctx.lineTo(bx + bW,   by + bH); ctx.lineTo(bx + bW,  by+bH-bcl);
+      ctx.stroke();
 
       // ── Person bounding box (only when YOLO detects someone) ──────────
       if (yolo.person_detected && yolo.position) {
@@ -398,24 +422,6 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
   const isMissing   = hasResult && !yolo.person_detected;
   const isViolation = yolo.alert_type === "BOUNDARY_VIOLATION";
 
-  const borderColor =
-    isMissing    ? "border-rose-500/80 border-solid"
-    : isViolation ? "border-red-500/80 border-solid"
-    : "border-sky-400/40 border-dashed";
-
-  const labelText =
-    isMissing    ? "PERSON NOT DETECTED"
-    : isViolation ? "BOUNDARY VIOLATION"
-    : "SEATING BOUNDARY";
-
-  const labelClass =
-    isMissing || isViolation
-      ? "bg-red-50/90 border border-rose-500/60 text-red-700"
-      : "bg-gray-50 border border-sky-500/30 text-sky-700";
-
-  const dotClass =
-    isMissing || isViolation ? "bg-rose-500 animate-ping" : "bg-emerald-400";
-
   const statusBadge =
     isMissing    ? "NOT SEATED ✗"
     : isViolation ? "OUT OF ZONE ⚠"
@@ -484,21 +490,6 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
           {/* YOLO overlay canvas */}
           <canvas ref={overlayRef} width={640} height={640}
             className="absolute inset-0 w-full h-full object-contain pointer-events-none" />
-
-          {/* Seating boundary guide box */}
-          {cameraActive && (
-            <div className={`absolute inset-x-[10%] top-[6%] bottom-[20%] pointer-events-none rounded-lg border transition-colors duration-300 ${borderColor}`}>
-              <div className={`absolute top-1 left-1.5 px-1.5 py-0.2 rounded text-[8px] font-mono font-bold tracking-wider flex items-center gap-1 shadow-sm ${labelClass}`}>
-                <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
-                {labelText}
-              </div>
-              {/* Corner brackets */}
-              <div className={`absolute -top-1 -left-1 w-3 h-3 border-t-2 border-l-2 ${isMissing || isViolation ? "border-rose-500" : "border-sky-400"}`} />
-              <div className={`absolute -top-1 -right-1 w-3 h-3 border-t-2 border-r-2 ${isMissing || isViolation ? "border-rose-500" : "border-sky-400"}`} />
-              <div className={`absolute -bottom-1 -left-1 w-3 h-3 border-b-2 border-l-2 ${isMissing || isViolation ? "border-rose-500" : "border-sky-400"}`} />
-              <div className={`absolute -bottom-1 -right-1 w-3 h-3 border-b-2 border-r-2 ${isMissing || isViolation ? "border-rose-500" : "border-sky-400"}`} />
-            </div>
-          )}
 
           {/* NOT DETECTED banner */}
           {cameraActive && isMissing && (

@@ -329,13 +329,16 @@ export class AiController {
         } catch (alertErr: any) {
           console.warn("[AI] visionMovementFrame alert save error:", alertErr?.message);
         }
-      } else if (mlResult?.person_detected && mlResult?.inside_boundary) {
-        // Person returned to valid position — restore seat presence
-        try {
+      }
+    } else if (mlResult?.person_detected && mlResult?.inside_boundary) {
+      // Person returned to valid position — restore seat presence if previously displaced/absent
+      try {
+        const currentSeatState = telemetryService.getState().seatMovementStates[seat_id];
+        if (currentSeatState && (!currentSeatState.occupied || currentSeatState.movementStatus !== "Normal")) {
           telemetryService.updateSeatPresence(seat_id, true, "Normal");
           telemetryService.broadcast();
-        } catch (_) {}
-      }
+        }
+      } catch (_) {}
     }
 
     res.json(mlResult);

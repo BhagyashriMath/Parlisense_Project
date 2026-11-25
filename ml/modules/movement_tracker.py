@@ -4,15 +4,18 @@ Physical Movement Tracker — YOLO-based multi-person detection.
 Detects and tracks every visible person using YOLOv8/v11 (class 0).
 Enforces a configurable rectangular boundary inside the camera frame.
 
-Alert rules (match the brief exactly):
-  - Any person whose bbox centre is outside the boundary
-      → alert_type = "BOUNDARY_VIOLATION"  (fires every frame; caller throttles)
-  - Person disappears from frame entirely (was visible, now gone)
+Alert rules:
+  - A person's bounding box must COMPLETELY leave the boundary box (zero overlap
+    between person bbox and boundary box) for BOUNDARY_GRACE_FRAMES consecutive
+    frames before firing alert_type = "BOUNDARY_VIOLATION"
+  - As long as any part of the detected person's bbox overlaps the boundary box,
+    inside_boundary = True and alert_type = "NONE"
+  - Person disappears from frame entirely for MISSING_GRACE_FRAMES consecutive frames
       → alert_type = "PERSON_MISSING"       (is_new_alert=True on first missing frame only)
       → subsequent missing frames            is_new_alert=False, alert_type="PERSON_STILL_MISSING"
   - Person reappears → missing state resets; next disappearance fires a NEW alert
-  - Temporary failures (< MISSING_GRACE_FRAMES consecutive misses) are suppressed
-    to avoid false alerts from brief detection glitches.
+  - Temporary failures (< grace frames) are suppressed to avoid false alerts from
+    brief detection glitches.
 
 Fallback when YOLO model is absent:
   - OpenCV skin-tone + variance detection on the actual camera frame
@@ -29,12 +32,30 @@ from typing import Optional, Dict, Any, List
 # (3 frames × 300 ms/frame ≈ 0.9 s grace period — absorbs brief detection glitches)
 MISSING_GRACE_FRAMES = 3
 
+# How many consecutive frames completely outside the boundary before firing BOUNDARY_VIOLATION
+BOUNDARY_GRACE_FRAMES = 3
+
+# Ignore tiny spurious detections (< 0.16% of frame area, e.g. < 4% x 4%)
+MIN_PERSON_AREA_PCT = 16.0
+
 DEFAULT_BOUNDARY = {
     "x1": 10.0,
     "y1":  5.0,
     "x2": 90.0,
     "y2": 95.0,
 }
+
+
+def box_overlaps_boundary(
+    nx1: float, ny1: float, nx2: float, ny2: float, bnd: Dict[str, float]
+) -> bool:
+    """Return True if any part of the person bbox overlaps the boundary box."""
+    return (
+        nx2 >= bnd["x1"]
+        and nx1 <= bnd["x2"]
+        and ny2 >= bnd["y1"]
+        and ny1 <= bnd["y2"]
+    )
 
 
 class MovementTracker:
@@ -54,11 +75,13 @@ class MovementTracker:
         self._load_model()
 
         # Per-session tracking state
-        self._track_counter: int        = 0
-        self._consecutive_misses: int   = 0   # frames in a row with no detection
-        self._missing_alerted: bool     = False  # True while person absent & alert already sent
-        self._last_track_id: int        = 1
-        self._was_detected: bool        = False   # was anyone visible in the previous frame?
+        self._track_counter: int          = 0
+        self._consecutive_misses: int     = 0   # frames in a row with no detection
+        self._missing_alerted: bool       = False  # True while person absent & alert already sent
+        self._consecutive_violations: int = 0   # frames in a row completely outside boundary
+        self._boundary_alerted: bool      = False  # True while outside & alert already sent
+        self._last_track_id: int          = 1
+        self._was_detected: bool          = False   # was anyone visible in the previous frame?
 
     # ── Model loading ──────────────────────────────────────────────────────────
 
@@ -115,11 +138,13 @@ class MovementTracker:
 
     def reset_session(self):
         """Call when a new parliamentary session starts to clear all tracking state."""
-        self._track_counter     = 0
-        self._consecutive_misses = 0
-        self._missing_alerted   = False
-        self._last_track_id     = 1
-        self._was_detected      = False
+        self._track_counter          = 0
+        self._consecutive_misses     = 0
+        self._missing_alerted        = False
+        self._consecutive_violations = 0
+        self._boundary_alerted       = False
+        self._last_track_id          = 1
+        self._was_detected           = False
 
     # ── YOLO inference ─────────────────────────────────────────────────────────
 
@@ -146,13 +171,19 @@ class MovementTracker:
             ny1  = y1 / h * 100
             nx2  = x2 / w * 100
             ny2  = y2 / h * 100
-            inside   = (bnd["x1"] <= cx <= bnd["x2"]) and (bnd["y1"] <= cy <= bnd["y2"])
+            area = max(0.0, nx2 - nx1) * max(0.0, ny2 - ny1)
+            if area < MIN_PERSON_AREA_PCT:
+                continue
+            inside = box_overlaps_boundary(nx1, ny1, nx2, ny2, bnd)
             detections.append({
                 "idx": idx, "cx": round(cx, 1), "cy": round(cy, 1),
                 "nx1": round(nx1, 1), "ny1": round(ny1, 1),
                 "nx2": round(nx2, 1), "ny2": round(ny2, 1),
                 "conf": round(conf, 3), "inside": inside,
             })
+
+        if not detections:
+            return self._on_no_detection(member_id, seat_id, bnd)
 
         return self._on_detections(detections, bnd, member_id, seat_id)
 
@@ -213,7 +244,7 @@ class MovementTracker:
                 nx1, ny1, nx2, ny2 = 30.0, 10.0, 70.0, 90.0
 
             conf = min(0.90, 0.60 + skin_ratio * 2)
-            inside = (bnd["x1"] <= cx <= bnd["x2"]) and (bnd["y1"] <= cy <= bnd["y2"])
+            inside = box_overlaps_boundary(nx1, ny1, nx2, ny2, bnd)
             det = {
                 "idx": 0, "cx": round(cx, 1), "cy": round(cy, 1),
                 "nx1": round(nx1, 1), "ny1": round(ny1, 1),
@@ -242,31 +273,50 @@ class MovementTracker:
         # detections get incremented IDs within this frame.
         track_id_base = self._last_track_id
         persons = []
-        any_violation = False
 
         for i, det in enumerate(dets):
             tid = track_id_base + i
             violation = not det["inside"]
-            if violation:
-                any_violation = True
             persons.append({
                 "track_id": tid,
                 "cx": det["cx"], "cy": det["cy"],
                 "bbox": {"x1": det["nx1"], "y1": det["ny1"],
                          "x2": det["nx2"], "y2": det["ny2"]},
-                "confidence":       det["conf"],
-                "inside_boundary":  det["inside"],
+                "confidence":         det["conf"],
+                "inside_boundary":    det["inside"],
                 "boundary_violation": violation,
             })
 
-        # Use the primary (highest-conf) person for the top-level position fields
-        primary = max(dets, key=lambda d: d["conf"])
+        # Select the primary foreground person (largest area weighted by confidence).
+        # If multiple people are visible (e.g. passerby in background), a violation only
+        # triggers if NO detected person overlaps the designated boundary box.
+        primary = max(
+            dets,
+            key=lambda d: max(1.0, (d["nx2"] - d["nx1"]) * (d["ny2"] - d["ny1"])) * d["conf"],
+        )
+        any_inside = any(d["inside"] for d in dets)
 
-        alert_type    = "BOUNDARY_VIOLATION" if any_violation else "NONE"
+        if any_inside:
+            self._consecutive_violations = 0
+            self._boundary_alerted = False
+            confirmed_violation = False
+            is_new_alert = False
+        else:
+            self._consecutive_violations += 1
+            if self._consecutive_violations >= BOUNDARY_GRACE_FRAMES:
+                confirmed_violation = True
+                is_new_alert = not self._boundary_alerted
+                self._boundary_alerted = True
+            else:
+                # Brief grace window — avoid flashing/alerting on 1-2 noisy frames
+                confirmed_violation = False
+                is_new_alert = False
+
+        alert_type    = "BOUNDARY_VIOLATION" if confirmed_violation else "NONE"
         alert_message = (
             "Warning: You have moved outside the designated boundary area. "
             "Please return to your assigned seat immediately."
-            if any_violation else ""
+            if confirmed_violation else ""
         )
 
         return {
@@ -285,11 +335,11 @@ class MovementTracker:
             },
             "persons":          persons,
             "confidence":       round(primary["conf"], 3),
-            "inside_boundary":  not any_violation,
+            "inside_boundary":  not confirmed_violation,
             "boundary":         bnd,
             "alert_type":       alert_type,
             "alert_message":    alert_message,
-            "is_new_alert":     any_violation,   # caller throttles boundary alerts
+            "is_new_alert":     is_new_alert,
             "timestamp_ms":     int(time.time() * 1000),
         }
 
@@ -319,6 +369,8 @@ class MovementTracker:
             }
 
         # Grace period exceeded — declare missing
+        self._consecutive_violations = 0
+        self._boundary_alerted = False
         is_new_alert = False
         if self._was_detected and not self._missing_alerted:
             is_new_alert          = True

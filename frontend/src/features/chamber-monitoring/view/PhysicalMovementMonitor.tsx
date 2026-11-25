@@ -95,6 +95,7 @@ export function PhysicalMovementMonitor({
   const timerRef    = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastAlertAt = useRef<number>(0);           // last boundary-violation alert timestamp
   const missingAlertsRef = useRef<boolean>(false); // true while person missing + alert fired
+  const inFlightRef = useRef<boolean>(false);      // prevents overlapping frame requests
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError,  setCameraError]  = useState<string | null>(null);
@@ -147,14 +148,29 @@ export function PhysicalMovementMonitor({
   const captureAndAnalyse = useCallback(async () => {
     const video   = videoRef.current;
     const capture = captureRef.current;
-    if (!video || !capture || video.readyState < 2) return;
+    if (!video || !capture || video.readyState < 2 || inFlightRef.current) return;
 
-    // Draw frame into the small off-screen canvas
+    // Crop video frame using the exact same aspect ratio as the displayed video stage
     const ctx = capture.getContext("2d");
     if (!ctx) return;
-    ctx.drawImage(video, 0, 0, CAPTURE_WIDTH, CAPTURE_HEIGHT);
+    const vw = video.videoWidth || CAPTURE_WIDTH;
+    const vh = video.videoHeight || CAPTURE_HEIGHT;
+    const dispW = video.clientWidth || CAPTURE_WIDTH;
+    const dispH = video.clientHeight || CAPTURE_HEIGHT;
+    const targetAspect = dispW / Math.max(1, dispH);
+    const srcAspect = vw / Math.max(1, vh);
+    let sx = 0, sy = 0, sw = vw, sh = vh;
+    if (srcAspect > targetAspect) {
+      sw = vh * targetAspect;
+      sx = (vw - sw) / 2;
+    } else if (srcAspect < targetAspect) {
+      sh = vw / targetAspect;
+      sy = (vh - sh) / 2;
+    }
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, CAPTURE_WIDTH, CAPTURE_HEIGHT);
     const b64 = capture.toDataURL("image/jpeg", ENCODE_QUALITY);
 
+    inFlightRef.current = true;
     try {
       const result = await sendVisionFrame({
         frame_b64:   b64,
@@ -197,6 +213,8 @@ export function PhysicalMovementMonitor({
       }
     } catch (_) {
       // Silently absorb — network hiccup should not crash the UI
+    } finally {
+      inFlightRef.current = false;
     }
   }, [memberId, seatId]);
 
@@ -463,7 +481,7 @@ export function PhysicalMovementMonitor({
           ref={canvasRef}
           width={640}
           height={360}
-          className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+          className="absolute inset-0 w-full h-full object-fill pointer-events-none"
         />
 
         {/* Off-screen frame capture canvas (hidden) */}

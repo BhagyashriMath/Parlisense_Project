@@ -35,7 +35,30 @@ app.add_middleware(
 session_service = SessionService()
 alert_service = AlertService()
 report_service = ReportService()
-movement_tracker = MovementTracker()
+base_movement_tracker = MovementTracker()
+movement_trackers: Dict[tuple, MovementTracker] = {}
+
+
+def get_movement_tracker(member_id: str, seat_id: str) -> MovementTracker:
+    """Return an isolated MovementTracker per (member_id, seat_id), sharing the loaded YOLO model."""
+    key = (member_id, seat_id)
+    tracker = movement_trackers.get(key)
+    if tracker is None:
+        tracker = MovementTracker.__new__(MovementTracker)
+        tracker.model_path = base_movement_tracker.model_path
+        tracker.model = base_movement_tracker.model
+        tracker.status = base_movement_tracker.status
+        tracker._track_counter = 0
+        tracker._consecutive_misses = 0
+        tracker._missing_alerted = False
+        tracker._consecutive_violations = 0
+        tracker._boundary_alerted = False
+        tracker._last_track_id = 1
+        tracker._was_detected = False
+        if len(movement_trackers) >= 128:
+            movement_trackers.pop(next(iter(movement_trackers)))
+        movement_trackers[key] = tracker
+    return tracker
 
 class EmergencyRequest(BaseModel):
     source: str = "Software Console"
@@ -236,7 +259,8 @@ def analyse_movement_frame(req: MovementFrameRequest):
         "x2": req.boundary_x2,
         "y2": req.boundary_y2,
     }
-    result = movement_tracker.process_frame(
+    tracker = get_movement_tracker(req.member_id, req.seat_id)
+    result = tracker.process_frame(
         frame_data=req.frame_b64,   # None → simulate
         boundary=boundary,
         member_id=req.member_id,

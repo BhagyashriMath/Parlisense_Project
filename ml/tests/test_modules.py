@@ -14,6 +14,12 @@ from modules.noise import NoiseAnalyzer
 from modules.disruption import DisruptionDetector
 from modules.scoring import MemberScoringEngine
 from modules.rule_engine import RuleEngine
+from modules.movement_tracker import (
+    MovementTracker,
+    BOUNDARY_GRACE_FRAMES,
+    MISSING_GRACE_FRAMES,
+    box_overlaps_boundary,
+)
 
 def test_speech_recognizer():
     sr = SpeechRecognizer()
@@ -115,6 +121,71 @@ def test_rule_engine_all_rules():
     r8_input = {"speaking_time": 100, "noise_level": 60, "agenda_relevance": 0.9, "emotion": "neutral", "offensive": False, "movement_status": "normal", "emergency": True}
     res8 = re_engine.evaluate(r8_input)
     assert any(a["rule_id"] == "RULE_8_EMERGENCY_BUTTON" and a["severity"] == "CRITICAL" for a in res8["alerts"])
+
+
+def _make_tracker():
+    tracker = MovementTracker.__new__(MovementTracker)
+    tracker.model_path = ""
+    tracker.model = None
+    tracker.status = "ACTIVE_TEST"
+    tracker._track_counter = 0
+    tracker._consecutive_misses = 0
+    tracker._missing_alerted = False
+    tracker._consecutive_violations = 0
+    tracker._boundary_alerted = False
+    tracker._last_track_id = 1
+    tracker._was_detected = False
+    return tracker
+
+
+def test_movement_tracker_full_exit_rule():
+    bnd = {"x1": 10.0, "y1": 5.0, "x2": 90.0, "y2": 84.0}
+    tracker = _make_tracker()
+
+    # 1. Center outside (cx=92.5 > 90), but bbox still overlaps boundary (nx1=85 <= 90) -> NO alert
+    assert box_overlaps_boundary(85.0, 20.0, 100.0, 80.0, bnd) is True
+    partial_det = [{"idx": 0, "cx": 92.5, "cy": 50.0, "nx1": 85.0, "ny1": 20.0, "nx2": 100.0, "ny2": 80.0, "conf": 0.9, "inside": True}]
+    for _ in range(5):
+        res = tracker._on_detections(partial_det, bnd, "M001", "S01")
+        assert res["inside_boundary"] is True
+        assert res["alert_type"] == "NONE"
+        assert res["is_new_alert"] is False
+
+    # 2. Completely outside boundary (nx1=91 > 90) -> suppressed for < BOUNDARY_GRACE_FRAMES, then fires once
+    assert box_overlaps_boundary(91.0, 20.0, 99.0, 80.0, bnd) is False
+    outside_det = [{"idx": 0, "cx": 95.0, "cy": 50.0, "nx1": 91.0, "ny1": 20.0, "nx2": 99.0, "ny2": 80.0, "conf": 0.9, "inside": False}]
+    for _ in range(BOUNDARY_GRACE_FRAMES - 1):
+        res = tracker._on_detections(outside_det, bnd, "M001", "S01")
+        assert res["alert_type"] == "NONE"
+
+    res_alert = tracker._on_detections(outside_det, bnd, "M001", "S01")
+    assert res_alert["inside_boundary"] is False
+    assert res_alert["alert_type"] == "BOUNDARY_VIOLATION"
+    assert res_alert["is_new_alert"] is True
+
+    res_repeat = tracker._on_detections(outside_det, bnd, "M001", "S01")
+    assert res_repeat["alert_type"] == "BOUNDARY_VIOLATION"
+    assert res_repeat["is_new_alert"] is False
+
+    # 3. Background passerby outside boundary while member is inside -> NO alert
+    two_dets = [
+        {"idx": 0, "cx": 50.0, "cy": 50.0, "nx1": 30.0, "ny1": 20.0, "nx2": 70.0, "ny2": 80.0, "conf": 0.9, "inside": True},
+        {"idx": 1, "cx": 95.0, "cy": 40.0, "nx1": 91.0, "ny1": 20.0, "nx2": 99.0, "ny2": 60.0, "conf": 0.7, "inside": False},
+    ]
+    res_bg = tracker._on_detections(two_dets, bnd, "M001", "S01")
+    assert res_bg["inside_boundary"] is True
+    assert res_bg["alert_type"] == "NONE"
+
+    # 4. Missing grace frames -> PERSON_MISSING fires once
+    for _ in range(MISSING_GRACE_FRAMES - 1):
+        res_m = tracker._on_no_detection("M001", "S01", bnd)
+        assert res_m["alert_type"] == "NONE"
+    res_missing = tracker._on_no_detection("M001", "S01", bnd)
+    assert res_missing["alert_type"] == "PERSON_MISSING"
+    assert res_missing["is_new_alert"] is True
+    res_still = tracker._on_no_detection("M001", "S01", bnd)
+    assert res_still["alert_type"] == "PERSON_STILL_MISSING"
+    assert res_still["is_new_alert"] is False
 
 if __name__ == "__main__":
     pytest.main(["-v", "tests/test_modules.py"])
