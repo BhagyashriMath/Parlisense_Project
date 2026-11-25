@@ -44,11 +44,11 @@ const ENCODE_QUALITY      = 0.65;   // JPEG quality
 // Bottom kept at 84% so the entire box sits cleanly above the identity bar.
 const BOUNDARY = { x1: 10, y1: 5, x2: 90, y2: 84 };
 
-// Audio alert repeat intervals
-// MISSING  : fires ONCE per episode (one-shot per disappearance).
-//            Resets only when the person reappears.
-// BOUNDARY : repeats every 10 s while outside zone (the person can hear and correct).
-const BOUNDARY_REPEAT_MS  = 10_000;
+// 3-warning escalation to Speaker:
+// Member receives 3 spoken warnings spaced by WARNING_INTERVAL_MS.
+// Only if still outside the camera box / absent after all 3 warnings is the Speaker notified.
+const MAX_CAMERA_WARNINGS = 3;
+const WARNING_INTERVAL_MS = 5_000;
 
 // Server-side report cooldown
 const REPORT_COOLDOWN_MS  = 20_000;
@@ -123,18 +123,19 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
   const streamRef  = useRef<MediaStream | null>(null);
   const timerRef   = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Alert timing refs (avoid re-renders on each frame)
-  const lastMissingAlertAt  = useRef<number>(0);
-  const lastBoundaryAlertAt = useRef<number>(0);
-  const lastReportAt        = useRef<number>(0);
-  const missingAlertFired   = useRef<boolean>(false); // tracks one-shot per episode
-  const violationActive     = useRef<boolean>(false);
-  const inFlightRef         = useRef<boolean>(false); // prevents overlapping frame requests
+  // Alert timing & 3-warning escalation refs (avoid re-renders on each frame)
+  const lastWarningAtRef      = useRef<number>(0);
+  const lastReportAt          = useRef<number>(0);
+  const warningCountRef       = useRef<number>(0);
+  const escalatedToSpeakerRef = useRef<boolean>(false);
+  const inFlightRef           = useRef<boolean>(false); // prevents overlapping frame requests
 
   // UI state
-  const [cameraActive,   setCameraActive]   = useState(false);
-  const [cameraError,    setCameraError]    = useState<string | null>(null);
-  const [hasResult,      setHasResult]      = useState(false);
+  const [cameraActive,       setCameraActive]       = useState(false);
+  const [cameraError,        setCameraError]        = useState<string | null>(null);
+  const [hasResult,          setHasResult]          = useState(false);
+  const [warningCount,       setWarningCount]       = useState(0);
+  const [escalatedToSpeaker, setEscalatedToSpeaker] = useState(false);
   const [yolo,           setYolo]           = useState<YoloResult>({
     person_detected: true, person_count: 0, track_id: 0,
     position: null, confidence: 0, inside_boundary: true,
@@ -169,21 +170,23 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
     streamRef.current?.getTracks().forEach(t => t.stop());
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
-    lastMissingAlertAt.current  = 0;
-    lastBoundaryAlertAt.current = 0;
-    missingAlertFired.current   = false;
-    violationActive.current     = false;
+    lastWarningAtRef.current      = 0;
+    warningCountRef.current       = 0;
+    escalatedToSpeakerRef.current = false;
+    inFlightRef.current           = false;
     setCameraActive(false);
     setHasResult(false);
+    setWarningCount(0);
+    setEscalatedToSpeaker(false);
     setYolo(prev => ({ ...prev, person_detected: true, alert_type: "NONE" }));
   }, []);
 
   useEffect(() => { startCamera(); return () => stopCamera(); }, [startCamera, stopCamera]);
 
   // ── Server presence report ─────────────────────────────────────────────────
-  const reportServer = useCallback(async (type: string, conf: number) => {
+  const reportServer = useCallback(async (type: string, conf: number, warnCount = 0) => {
     const now = Date.now();
-    const isTransition = type === "NORMAL" || type === "MEMBER_ABSENT";
+    const isTransition = type === "NORMAL" || type === "MEMBER_ABSENT" || warnCount >= MAX_CAMERA_WARNINGS;
     if (!isTransition && now - lastReportAt.current < REPORT_COOLDOWN_MS) return;
     lastReportAt.current = now;
     try {
@@ -193,6 +196,7 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
         body: JSON.stringify({
           member_id: memberId, seat_id: seatId, mic_id: micId,
           violation_type: type, confidence: conf.toFixed(2),
+          warning_count: warnCount,
           timestamp: new Date().toISOString(), session_id: null,
         }),
       });
@@ -243,42 +247,61 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
     setYolo(result);
     setHasResult(true);
 
-    // ── Audio alert logic ──────────────────────────────────────────────────
-    if (!result.person_detected) {
-      // Person not visible.
-      // Fire audio ONCE per missing episode (when Python sends is_new_alert=true).
-      // Do NOT repeat — user requirement: one alert per disappearance event.
-      if (result.is_new_alert && result.alert_type === "PERSON_MISSING") {
+    // ── 3-warning escalation logic ─────────────────────────────────────────
+    // Only warn the member first (up to 3 times). Escalate to the Speaker
+    // ONLY if the member still has not returned inside the box after 3 warnings.
+    const isMissingNow = !result.person_detected;
+    const isOutsideNow = result.person_detected && result.alert_type === "BOUNDARY_VIOLATION";
+
+    if (isMissingNow || isOutsideNow) {
+      const now = Date.now();
+      if (warningCountRef.current === 0) {
+        warningCountRef.current = 1;
+        lastWarningAtRef.current = now;
+        setWarningCount(1);
         speak(
-          "Warning. You are not visible in the camera frame. " +
-          "Please return to your seat and face the camera."
+          isMissingNow
+            ? "Warning 1 of 3. You are not visible in the camera box. Please come back in front of the camera."
+            : "Warning 1 of 3. You have moved outside the camera box. Please return inside the box."
         );
-      }
-      violationActive.current = true;
-      reportServer("MEMBER_ABSENT", 0.95);
-      lastBoundaryAlertAt.current = 0;
-
-    } else {
-      // Person is visible — missing episode ended, boundary timer resets
-      lastMissingAlertAt.current = 0;
-
-      if (result.alert_type === "BOUNDARY_VIOLATION") {
-        const now2 = Date.now();
-        if (now2 - lastBoundaryAlertAt.current >= BOUNDARY_REPEAT_MS) {
-          lastBoundaryAlertAt.current = now2;
+      } else if (
+        warningCountRef.current < MAX_CAMERA_WARNINGS &&
+        now - lastWarningAtRef.current >= WARNING_INTERVAL_MS
+      ) {
+        const nextWarn = warningCountRef.current + 1;
+        warningCountRef.current = nextWarn;
+        lastWarningAtRef.current = now;
+        setWarningCount(nextWarn);
+        if (nextWarn < MAX_CAMERA_WARNINGS) {
           speak(
-            "Warning. You have moved outside your designated boundary area. " +
-            "Please return to your assigned seat immediately."
+            `Warning ${nextWarn} of ${MAX_CAMERA_WARNINGS}. Please come back in front of the camera box immediately.`
+          );
+        } else {
+          speak(
+            `Final warning ${MAX_CAMERA_WARNINGS} of ${MAX_CAMERA_WARNINGS}. Return inside the camera box now, otherwise the Speaker will be notified.`
           );
         }
-        violationActive.current = true;
-        reportServer("UNAUTHORIZED_MOVEMENT", 0.90);
-      } else {
-        lastBoundaryAlertAt.current = 0;
-        if (violationActive.current) {
-          violationActive.current = false;
-          reportServer("NORMAL", 0.95);
-        }
+      } else if (
+        warningCountRef.current >= MAX_CAMERA_WARNINGS &&
+        !escalatedToSpeakerRef.current &&
+        now - lastWarningAtRef.current >= WARNING_INTERVAL_MS
+      ) {
+        escalatedToSpeakerRef.current = true;
+        setEscalatedToSpeaker(true);
+        speak("Alert sent to the Honourable Speaker. You are not in front of the camera.");
+        reportServer(isMissingNow ? "MEMBER_ABSENT" : "UNAUTHORIZED_MOVEMENT", 0.95, MAX_CAMERA_WARNINGS);
+      }
+    } else {
+      // Member is inside the camera box — reset warning counter & restore normal if escalated
+      if (warningCountRef.current > 0) {
+        warningCountRef.current = 0;
+        lastWarningAtRef.current = 0;
+        setWarningCount(0);
+      }
+      if (escalatedToSpeakerRef.current) {
+        escalatedToSpeakerRef.current = false;
+        setEscalatedToSpeaker(false);
+        reportServer("NORMAL", 0.95, 0);
       }
     }
   }, [memberId, seatId, reportServer]);
@@ -496,9 +519,15 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
             <div className="absolute top-2 left-2 right-2 p-1.5 rounded-lg bg-red-50/95 border border-rose-500/80 text-red-800 text-[10px] font-semibold flex items-center justify-between gap-1.5 shadow-lg backdrop-blur-sm z-20 animate-pulse">
               <span className="flex items-center gap-1.5 min-w-0">
                 <span className="w-2 h-2 rounded-full bg-rose-500 flex-shrink-0 animate-ping" />
-                <span className="truncate">⚠ PERSON NOT DETECTED — Audio alert active</span>
+                <span className="truncate">
+                  {escalatedToSpeaker
+                    ? "⚠ NOT IN CAMERA — Speaker notified"
+                    : `⚠ Warning ${warningCount}/${MAX_CAMERA_WARNINGS} — Return to camera`}
+                </span>
               </span>
-              <span className="font-mono text-[8px] bg-rose-900/80 text-red-700 px-1 py-0.2 rounded border border-rose-500/40 font-bold uppercase flex-shrink-0">NOT SEATED</span>
+              <span className="font-mono text-[8px] bg-rose-900/80 text-red-100 px-1 py-0.2 rounded border border-rose-500/40 font-bold uppercase flex-shrink-0">
+                {escalatedToSpeaker ? "SPEAKER ALERT" : `WARN ${warningCount}/${MAX_CAMERA_WARNINGS}`}
+              </span>
             </div>
           )}
 
@@ -507,9 +536,15 @@ export function MemberSelfCamera({ memberId, seatId, micId, memberName, classNam
             <div className="absolute top-2 left-2 right-2 p-1.5 rounded-lg bg-red-50/95 border border-red-500/80 text-red-800 text-[10px] font-semibold flex items-center justify-between gap-1.5 shadow-lg z-20 animate-pulse">
               <span className="flex items-center gap-1.5 min-w-0">
                 <AlertTriangle className="w-3 h-3 text-red-500 flex-shrink-0" />
-                <span className="truncate">⚠ BOUNDARY VIOLATION — Audio alert active</span>
+                <span className="truncate">
+                  {escalatedToSpeaker
+                    ? "⚠ OUTSIDE BOX — Speaker notified"
+                    : `⚠ Warning ${warningCount}/${MAX_CAMERA_WARNINGS} — Move inside box`}
+                </span>
               </span>
-              <span className="font-mono text-[8px] bg-red-900/80 text-red-200 px-1 py-0.2 rounded border border-red-500/40 font-bold flex-shrink-0">OUT OF ZONE</span>
+              <span className="font-mono text-[8px] bg-red-900/80 text-red-200 px-1 py-0.2 rounded border border-red-500/40 font-bold flex-shrink-0">
+                {escalatedToSpeaker ? "SPEAKER ALERT" : `WARN ${warningCount}/${MAX_CAMERA_WARNINGS}`}
+              </span>
             </div>
           )}
 

@@ -81,12 +81,17 @@ export class AiService {
         });
         if (res.ok) {
           const data: any = await res.json();
+          // Guard against false-positive off-topic alerts when local keyword/parliamentary
+          // check clearly recognises agenda or parliamentary terms.
+          const localCheck = this.analyzeSpeechRelevance(text, currentTopic);
+          const isExplicitOffTopic = localCheck.isOffTopic && localCheck.score < 0.35;
+          const sbertIrrelevant = data.category === "IRRELEVANT" && localCheck.matched.length === 0;
           return {
-            score:        Number(data.score ?? 0.5),
-            isOffTopic:   data.category === "IRRELEVANT",
-            matched:      [],
-            category:     data.category ?? "RELEVANT",
-            fireAlert:    Boolean(data.fire_alert),
+            score:        localCheck.matched.length > 0 ? Math.max(Number(data.score ?? 0.5), localCheck.score) : Number(data.score ?? 0.5),
+            isOffTopic:   isExplicitOffTopic || sbertIrrelevant,
+            matched:      localCheck.matched,
+            category:     (localCheck.matched.length > 0 && data.category === "IRRELEVANT") ? "RELEVANT" : (data.category ?? "RELEVANT"),
+            fireAlert:    Boolean(data.fire_alert) && (isExplicitOffTopic || localCheck.matched.length === 0),
             alertMessage: data.alert_message ?? "",
           };
         }
@@ -95,7 +100,7 @@ export class AiService {
       }
     }
 
-    // ── Fallback: keyword + NB scoring ───────────────────────────────────
+    // ── Fallback: keyword scoring ────────────────────────────────────────
     const result = this.analyzeSpeechRelevance(text, currentTopic);
     return {
       ...result,
@@ -109,28 +114,41 @@ export class AiService {
    * Synchronous keyword-based fallback (used by telemetry tick + when
    * the async SBERT path is not yet available).
    */
-  analyzeSpeechRelevance(text: string, currentTopic?: string): { score: number; isOffTopic: boolean; matched: string[] } {
+  analyzeSpeechRelevance(
+    text: string,
+    currentTopic?: string,
+    topics?: Array<{ title: string; description?: string }>
+  ): { score: number; isOffTopic: boolean; matched: string[] } {
     const lower = (text || "").toLowerCase();
     if (!lower.trim()) return { score: 0, isOffTopic: false, matched: [] };
 
-    // Build a topic-aware keyword set.
-    // Always include parliamentary/procedural terms, then enrich with words
-    // derived from the active bill title so detection adapts at runtime.
+    // Build a topic-aware keyword set including active bill, configured sub-topics,
+    // and general parliamentary/governance vocabulary so natural on-agenda speech is never penalized.
     const baseKeywords = new Set([
-      "education", "school", "schools", "digital", "ai", "teacher", "budget",
-      "broadband", "rural", "stem", "grant", "student", "privacy", "governance",
+      "education", "school", "schools", "digital", "ai", "teacher", "teachers", "budget",
+      "broadband", "rural", "stem", "grant", "student", "students", "privacy", "governance",
       "infrastructure", "pedagogy", "curriculum", "solar", "connectivity", "audit", "grants"
     ]);
-    const topicWords = currentTopic?.toLowerCase().match(/[a-z]{3,}/g) || [];
-    // Replace the default bill-specific base when a different topic is active
-    const stopFunctionWords = new Set(["and", "for", "the", "with", "from", "bill", "act", "into", "that"]);
+    const combinedTopicText = [
+      currentTopic || "",
+      ...(topics || []).map((t) => `${t.title || ""} ${t.description || ""}`)
+    ].join(" ");
+    const topicWords = combinedTopicText.toLowerCase().match(/[a-z]{3,}/g) || [];
+    const stopFunctionWords = new Set(["and", "for", "the", "with", "from", "bill", "act", "into", "that", "this", "are", "was", "will", "about"]);
     const hasNewTopic = topicWords.some((w) => !stopFunctionWords.has(w) && !baseKeywords.has(w));
     const keywords = new Set(hasNewTopic ? [] : [...baseKeywords]);
     for (const word of topicWords) {
       if (!stopFunctionWords.has(word)) keywords.add(word);
     }
-    // Always keep parliamentary core terms regardless of topic
-    for (const coreWord of ["parliament", "committee", "legislation", "amendment", "clause", "section", "member", "minister", "honourable"]) {
+    // Always keep parliamentary, policy, and governance terms regardless of topic
+    for (const coreWord of [
+      "parliament", "committee", "legislation", "amendment", "clause", "section", "member",
+      "minister", "honourable", "speaker", "chair", "house", "government", "policy",
+      "agenda", "proposal", "propose", "support", "system", "public", "people", "state",
+      "national", "country", "development", "citizens", "welfare", "rights", "law", "fund",
+      "funding", "budget", "program", "scheme", "data", "technology", "service", "services",
+      "question", "request", "thank", "agree", "point", "issue", "report", "review"
+    ]) {
       keywords.add(coreWord);
     }
 
@@ -138,25 +156,26 @@ export class AiService {
       new RegExp(`\\b${keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(lower)
     );
 
-    if (
-      lower.includes("cricket") ||
-      lower.includes("resort") ||
-      lower.includes("vacation") ||
-      lower.includes("movie") ||
-      lower.includes("personal property")
-    ) {
+    const explicitOffTopicMarkers = [
+      "cricket", "resort", "resorts", "vacation", "movie", "cinema",
+      "bollywood", "personal property", "film festival", "tourist", "horoscope", "football match"
+    ];
+    if (explicitOffTopicMarkers.some((marker) => lower.includes(marker))) {
       return { score: 0.22, isOffTopic: true, matched: [] };
     }
 
-    const base = (matched.length / 5) * 0.7 + 0.3;
-    // Raise minimum floor: short sentences with no keywords should score 0.50
-    // so normal conversational phrases don't constantly trip the off-topic rule.
-    const score = Math.min(0.98, Math.max(0.50, base));
-    const modelProbability = this.predictModel(this.agendaModel, text).on_topic;
-    const blendedScore = modelProbability === undefined ? score : (score * 0.8) + (modelProbability * 0.2);
-    // Use a lower threshold (0.38) so only genuinely off-topic speech is flagged
-    const minThreshold = rulesConfig?.thresholds?.agenda_similarity_min || 0.38;
-    return { score: Number(blendedScore.toFixed(2)), isOffTopic: blendedScore < minThreshold, matched };
+    const contentTokens = lower.match(/\b[a-z]{4,}\b/g) || [];
+    // If someone delivers a long statement (>= 8 content words) with ZERO overlap with
+    // the agenda, sub-topics, or any parliamentary/governance term, treat as off-topic.
+    if (matched.length === 0 && contentTokens.length >= 8) {
+      return { score: 0.30, isOffTopic: true, matched: [] };
+    }
+
+    // Normal/on-topic speech or short conversational phrases stay safely above threshold (>= 0.62)
+    const base = matched.length > 0
+      ? Math.min(0.98, 0.68 + Math.min(matched.length, 5) * 0.06)
+      : 0.62;
+    return { score: Number(base.toFixed(2)), isOffTopic: false, matched };
   }
 
   /**
@@ -165,14 +184,14 @@ export class AiService {
    */
   analyzeEmotion(text: string, noiseDb: number): { label: string; confidence: number; isHeated: boolean } {
     const lower = (text || "").toLowerCase();
-    // Angry: extreme language or very loud acoustics
+    // Angry: extreme language or sustained very loud acoustics
     const angryKeywords = ["shut up", "disgrace", "liar", "fraud", "traitor", "idiot", "stupid", "fool", "moron", "scoundrel", "bloody fool"];
-    if (angryKeywords.some((kw) => lower.includes(kw)) || noiseDb > 82) {
+    if (angryKeywords.some((kw) => lower.includes(kw)) || noiseDb > 86) {
       return { label: "Angry", confidence: 0.92, isHeated: true };
     }
-    // Heated: strong dissent language or moderately loud acoustics
-    const heatedKeywords = ["unacceptable", "outrageous", "shame", "shameful", "protest", "disgraceful", "corrupt", "criminal", "rubbish", "nonsense", "this is wrong", "intolerable", "objection"];
-    if (heatedKeywords.some((kw) => lower.includes(kw)) || noiseDb > 74) {
+    // Heated: strong unparliamentary agitation or sustained loud acoustics (> 80 dB)
+    const heatedKeywords = ["unacceptable", "outrageous", "shameful", "disgraceful", "rubbish", "nonsense", "intolerable"];
+    if (heatedKeywords.some((kw) => lower.includes(kw)) || noiseDb > 80) {
       return { label: "Heated", confidence: 0.88, isHeated: true };
     }
     // Positive: appreciation and commendation
@@ -203,8 +222,9 @@ export class AiService {
       const pattern = term.split(/\s+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
       return new RegExp(`\\b${pattern}\\b`, "i").test(lower);
     });
-    const modelProbability = this.predictModel(this.offensiveModel, text).offensive || 0;
-    return { isOffensive: flagged.length > 0 || modelProbability >= 0.65, flaggedWords: flagged };
+    // Use explicit word-boundary lexical detection rather than the 20-doc NB artifact
+    // which previously misclassified everyday words like "you", "are", "house" as offensive.
+    return { isOffensive: flagged.length > 0, flaggedWords: flagged };
   }
 
   /**

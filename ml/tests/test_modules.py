@@ -14,6 +14,7 @@ from modules.noise import NoiseAnalyzer
 from modules.disruption import DisruptionDetector
 from modules.scoring import MemberScoringEngine
 from modules.rule_engine import RuleEngine
+from modules.agenda_sbert import AgendaRelevanceDetector
 from modules.movement_tracker import (
     MovementTracker,
     BOUNDARY_GRACE_FRAMES,
@@ -51,6 +52,12 @@ def test_offensive_detector():
     od = OffensiveLanguageDetector()
     safe = od.detect("The honourable member raised a valid point.")
     assert safe["is_offensive"] is False
+
+    normal_house = od.detect("You are in this house and I support this bill.")
+    assert normal_house["is_offensive"] is False
+
+    normal_edu = od.detect("Thank you speaker I want to talk about our education system.")
+    assert normal_edu["is_offensive"] is False
 
     offensive = od.detect("You are an idiot, a thief and a corrupt liar!")
     assert offensive["is_offensive"] is True
@@ -186,6 +193,18 @@ def test_movement_tracker_full_exit_rule():
     res_still = tracker._on_no_detection("M001", "S01", bnd)
     assert res_still["alert_type"] == "PERSON_STILL_MISSING"
     assert res_still["is_new_alert"] is False
+
+
+def test_agenda_sbert_no_false_alerts_on_normal_speech():
+    detector = AgendaRelevanceDetector()
+    agenda = "Digital Education & AI Governance Bill 2026"
+    for phrase in [
+        "Thank you speaker I want to talk about our education system.",
+        "We need better facilities for students and teachers in rural schools.",
+        "Yes sir I agree with the honourable minister.",
+    ]:
+        res = detector.analyse(phrase, agenda)
+        assert res["fire_alert"] is False
 
 if __name__ == "__main__":
     pytest.main(["-v", "tests/test_modules.py"])

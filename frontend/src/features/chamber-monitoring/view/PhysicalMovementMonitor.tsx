@@ -40,7 +40,8 @@ import { sendVisionFrame } from "../../../infrastructure/api/api";
 
 // ── Tuning constants ──────────────────────────────────────────────────────────
 const FRAME_INTERVAL_MS   = 200;   // capture a frame every 200 ms (~5 FPS)
-const ALERT_COOLDOWN_MS   = 20_000; // min gap between boundary-violation audio alerts
+const MAX_WARNINGS        = 3;     // 3 warnings before Speaker escalation
+const WARNING_INTERVAL_MS = 5_000; // gap between warnings
 const ENCODE_QUALITY      = 0.65;  // JPEG quality for frame transmission (lower = faster)
 const CAPTURE_WIDTH       = 320;   // downscale before sending (saves bandwidth)
 const CAPTURE_HEIGHT      = 180;
@@ -93,8 +94,8 @@ export function PhysicalMovementMonitor({
   const captureRef  = useRef<HTMLCanvasElement | null>(null); // off-screen capture canvas
   const streamRef   = useRef<MediaStream | null>(null);
   const timerRef    = useRef<ReturnType<typeof setInterval> | null>(null);
-  const lastAlertAt = useRef<number>(0);           // last boundary-violation alert timestamp
-  const missingAlertsRef = useRef<boolean>(false); // true while person missing + alert fired
+  const lastAlertAt = useRef<number>(0);           // last warning timestamp
+  const warningCountRef = useRef<number>(0);       // 0..3 warnings given
   const inFlightRef = useRef<boolean>(false);      // prevents overlapping frame requests
 
   const [cameraActive, setCameraActive] = useState(false);
@@ -139,6 +140,9 @@ export function PhysicalMovementMonitor({
       streamRef.current = null;
     }
     if (videoRef.current) videoRef.current.srcObject = null;
+    warningCountRef.current = 0;
+    lastAlertAt.current = 0;
+    inFlightRef.current = false;
     setCameraActive(false);
     setTrackResult(null);
   }, []);
@@ -184,32 +188,33 @@ export function PhysicalMovementMonitor({
 
       setTrackResult(result);
 
-      // ── Audio alert logic ─────────────────────────────────────────────────
+      // ── 3-warning escalation audio logic ────────────────────────────────
       const now = Date.now();
+      const isOutOrMissing = !result.person_detected || result.alert_type === "BOUNDARY_VIOLATION";
 
-      if (result.alert_type === "PERSON_MISSING") {
-        // Fire audio exactly once per missing episode
-        if (!missingAlertsRef.current) {
-          missingAlertsRef.current = true;
+      if (isOutOrMissing) {
+        if (warningCountRef.current === 0) {
+          warningCountRef.current = 1;
+          lastAlertAt.current = now;
           speakBoundaryAlert(
-            result.alert_message ||
-            "Warning: You are not visible in the camera frame. Please return to your seat and face the camera."
+            `Warning 1 of ${MAX_WARNINGS}. Please return in front of the camera box.`
+          );
+        } else if (
+          warningCountRef.current < MAX_WARNINGS &&
+          now - lastAlertAt.current >= WARNING_INTERVAL_MS
+        ) {
+          const next = warningCountRef.current + 1;
+          warningCountRef.current = next;
+          lastAlertAt.current = now;
+          speakBoundaryAlert(
+            next < MAX_WARNINGS
+              ? `Warning ${next} of ${MAX_WARNINGS}. Please return inside the camera box immediately.`
+              : `Final warning ${MAX_WARNINGS} of ${MAX_WARNINGS}. Return inside the camera box now.`
           );
         }
-      } else if (result.person_detected) {
-        // Person is visible → reset missing tracker so next disappearance fires fresh
-        missingAlertsRef.current = false;
-
-        if (result.alert_type === "BOUNDARY_VIOLATION") {
-          // Throttle boundary alert to once every ALERT_COOLDOWN_MS
-          if (now - lastAlertAt.current >= ALERT_COOLDOWN_MS) {
-            lastAlertAt.current = now;
-            speakBoundaryAlert(
-              result.alert_message ||
-              "Warning: You have moved outside the designated boundary area. Please return immediately."
-            );
-          }
-        }
+      } else {
+        warningCountRef.current = 0;
+        lastAlertAt.current = 0;
       }
     } catch (_) {
       // Silently absorb — network hiccup should not crash the UI

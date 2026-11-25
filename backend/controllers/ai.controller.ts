@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { telemetryService } from "../services/telemetry.service";
 import { memberService } from "../services/member.service";
+import { sessionService } from "../services/session.service";
 import { alertRepository } from "../repositories/alert.repository";
 import { auditRepository } from "../repositories/audit.repository";
 import { transcriptRepository } from "../repositories/transcript.repository";
@@ -77,9 +78,10 @@ export class AiController {
       }
 
       if (speakingMember) {
+        const activeBill = sessionService.getConfig().current_topic || telemetryService.getState().currentBill;
         const speechAnalysis = await aiService.analyzeSpeechRelevanceAsync(
           transcript_snippet,
-          telemetryService.getState().currentBill
+          activeBill
         );
         const emotionAnalysis = aiService.analyzeEmotion(
           transcript_snippet,
@@ -96,8 +98,10 @@ export class AiController {
           relevance: speechAnalysis.score
         });
 
-        // Fire off-topic alert immediately if SBERT says so
-        if (speechAnalysis.fireAlert && speechAnalysis.alertMessage) {
+        // Fire off-topic alert only for floor members after initial opening remarks
+        // and when both SBERT and local agenda check agree it is off-topic.
+        const speakingSeconds = telemetryService.getState().speakingDuration || 0;
+        if (!isSpeakerMember && speakingSeconds > 20 && speechAnalysis.isOffTopic && speechAnalysis.fireAlert && speechAnalysis.alertMessage) {
           const alertId = `ALT-TOP-SBERT-${Date.now()}`;
           const relPct = Math.round(speechAnalysis.score * 100);
           await alertRepository.save({
@@ -125,7 +129,7 @@ export class AiController {
   }
 
   async memberPresence(req: Request, res: Response): Promise<void> {
-    const { member_id, violation_type, seat_id, confidence } = req.body;
+    const { member_id, violation_type, seat_id, confidence, warning_count } = req.body;
     const member = await memberService.getById(member_id);
 
     const resolvedSeatId = seat_id || member?.seat_id;
@@ -133,6 +137,7 @@ export class AiController {
     if (violation_type === "NORMAL" || violation_type === "COMPLIANT") {
       if (resolvedSeatId) {
         telemetryService.updateSeatPresence(resolvedSeatId, true, "Normal");
+        telemetryService.broadcast();
       }
       res.json({ status: "PRESENCE_RESTORED", member_id, seat_id: resolvedSeatId });
       return;
@@ -159,6 +164,9 @@ export class AiController {
       const movementAlertAlreadyActive = alerts.some((alert) => alert.rule_id === "RULE_7_UNAUTHORIZED_MOVEMENT");
       if (!movementAlertAlreadyActive) {
         const alertId = `ALT-PRES-${member_id}-${Date.now()}`;
+        const warnText = typeof warning_count === "number" && warning_count >= 3
+          ? ` after ${warning_count} warnings`
+          : "";
         await alertRepository.save({
           alert_id: alertId,
           session_id: sessionId,
@@ -169,18 +177,18 @@ export class AiController {
           severity: effectiveViolation === "MEMBER_ABSENT" || wrongSeat ? "HIGH" : "MEDIUM",
           alert_level: effectiveViolation === "MEMBER_ABSENT" || wrongSeat ? 3 : 2,
           title: effectiveViolation === "MEMBER_ABSENT"
-            ? `Member Absent — No Face Visible — ${member.name}`
+            ? `Member Not in Front of Camera — ${member.name}`
             : wrongSeat
               ? `Wrong Seat Occupancy — ${member.name}`
-              : `Significant Movement Detected — ${member.name}`,
+              : `Outside Camera Boundary${warnText} — ${member.name}`,
           description: wrongSeat
             ? `${member.name} was detected at ${seat_id}; assigned seat is ${member.seat_id}.`
             : effectiveViolation === "MEMBER_ABSENT"
-              ? `Computer vision camera detected no face visible in assigned seat for ${member.name} (${resolvedSeatId || member.seat_id}). Member marked NOT SEATED.`
-              : `Vision detected displacement for ${member.name} (Seat ${resolvedSeatId || member.seat_id}).`,
+              ? `${member.name} (${resolvedSeatId || member.seat_id}) is not visible in front of the camera${warnText}. Member marked NOT SEATED.`
+              : `${member.name} (Seat ${resolvedSeatId || member.seat_id}) moved completely outside the designated camera box${warnText}.`,
           member_audio_message: effectiveViolation === "MEMBER_ABSENT"
-            ? "No face detected in camera. Please return to your seat and face the camera."
-            : "Please remain in your assigned seat position.",
+            ? "Alert sent to the Honourable Speaker. You are not in front of the camera."
+            : "Alert sent to the Honourable Speaker. Please return to your assigned seat.",
           suspension_recommended: false,
           source_module: "Member Presence Monitor",
           status: "ACTIVE"
@@ -262,75 +270,10 @@ export class AiController {
       };
     }
 
-    // Fire telemetry alerts for boundary violations / missing person
-    // is_new_alert=true means it is the FIRST frame of this violation event
-    if (mlResult?.is_new_alert) {
-      const alertType: string = mlResult.alert_type || "NONE";
-      if (alertType === "BOUNDARY_VIOLATION" || alertType === "PERSON_MISSING") {
-        try {
-          const member = await memberService.getById(member_id).catch(() => null);
-          const sessionId = telemetryService.getState().sessionId;
-
-          // Check for a recently active movement alert to avoid duplicates
-          const { alerts: existingAlerts } = await alertRepository.findAll({
-            sessionId,
-            memberId: member_id,
-            status: "ACTIVE",
-          });
-          const recentMovement = existingAlerts.some(
-            (a) => a.rule_id === "RULE_7_UNAUTHORIZED_MOVEMENT" &&
-                   Date.now() - new Date(a.created_at || 0).getTime() < 45_000
-          );
-
-          if (!recentMovement) {
-            const alertId = `ALT-MOV-${member_id}-${Date.now()}`;
-            const isMissing = alertType === "PERSON_MISSING";
-
-            await alertRepository.save({
-              alert_id: alertId,
-              session_id: sessionId,
-              member_id,
-              seat_id: seat_id || member?.seat_id || "S01",
-              rule_id: "RULE_7_UNAUTHORIZED_MOVEMENT",
-              type: isMissing ? "MEMBER_ABSENT" : "UNAUTHORIZED_MOVEMENT",
-              severity: isMissing ? "HIGH" : "MEDIUM",
-              alert_level: isMissing ? 3 : 2,
-              title: isMissing
-                ? `Member Not Visible — ${member?.name || member_id}`
-                : `Boundary Violation — ${member?.name || member_id}`,
-              description: isMissing
-                ? `YOLO camera tracker: ${member?.name || member_id} is not visible in the camera frame.`
-                : `YOLO camera tracker: ${member?.name || member_id} moved outside the designated boundary zone.`,
-              member_audio_message: mlResult.alert_message || (
-                isMissing
-                  ? "You are not visible in the camera. Please return to your seat and face the camera."
-                  : "You have moved outside your designated area. Please return immediately."
-              ),
-              suspension_recommended: false,
-              source_module: "YOLO Physical Movement Tracker",
-              status: "ACTIVE",
-            });
-
-            if (!isMissing && member) {
-              await alertRepository.insertViolation(alertId, member_id, "UNAUTHORIZED_MOVEMENT", 10);
-              await memberService.update(member_id, {
-                violations_count: (member.violations_count || 0) + 1,
-              });
-            }
-
-            // Update seat movement state in telemetry
-            telemetryService.updateSeatPresence(
-              seat_id,
-              !isMissing,
-              isMissing ? "Absent" : "Well Rush / Displaced"
-            );
-            telemetryService.broadcast();
-          }
-        } catch (alertErr: any) {
-          console.warn("[AI] visionMovementFrame alert save error:", alertErr?.message);
-        }
-      }
-    } else if (mlResult?.person_detected && mlResult?.inside_boundary) {
+    // Do NOT escalate to the Speaker on frame 1 of leaving the box/camera.
+    // The frontend issues 3 member warnings first and calls /api/ai/member-presence
+    // only if the member is still outside the box after all 3 warnings.
+    if (mlResult?.person_detected && mlResult?.inside_boundary) {
       // Person returned to valid position — restore seat presence if previously displaced/absent
       try {
         const currentSeatState = telemetryService.getState().seatMovementStates[seat_id];

@@ -286,13 +286,16 @@ export function ParliamentProvider({ children }: { children: ReactNode }) {
         source.connect(analyser);
         const dataArray = new Uint8Array(analyser.frequencyBinCount);
 
+        let smoothedDb = 52;
         intervalId = setInterval(() => {
           analyser.getByteFrequencyData(dataArray);
           let sum = 0;
           for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
           const avg = sum / dataArray.length;
-          // Calculate realistic acoustic decibels (42 dB ambient up to 96 dB for loud voice)
-          const decibels = Math.round((42 + (avg / 128) * 46) * 10) / 10;
+          // Calibrated mic dB (42 dB ambient; normal speaking ~50-68 dB; loud shouting ~82+ dB)
+          const rawDb = 42 + Math.min(44, (avg / 180) * 40);
+          smoothedDb = smoothedDb * 0.7 + rawDb * 0.3;
+          const decibels = Math.round(smoothedDb * 10) / 10;
           setLiveMicDb(decibels);
           sendAudioTelemetry(decibels, undefined, selectedMemberIdRef.current).catch(() => {});
         }, 300);

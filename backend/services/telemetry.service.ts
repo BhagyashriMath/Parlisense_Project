@@ -59,6 +59,8 @@ export class TelemetryService {
   private triggeredSpeakerAlerts: Set<string> = new Set();
   private lastAlertTimestamps: Record<string, number> = {};
   private disciplinaryEventKeys = new Set<string>();
+  private lastEvaluatedTranscriptId: string = "";
+  private consecutiveHighNoiseTicks: number = 0;
 
   constructor() {
     this.state = {
@@ -341,11 +343,17 @@ export class TelemetryService {
         party: member?.party
       };
     });
-    const latestTranscriptText = recentTranscripts.length > 0
-      ? recentTranscripts[recentTranscripts.length - 1].text
-      : "";
+    const latestTranscript = recentTranscripts.length > 0
+      ? recentTranscripts[recentTranscripts.length - 1]
+      : null;
+    const latestTranscriptText = latestTranscript?.text || "";
+    const latestTranscriptId = latestTranscript?.id || "";
 
-    const agendaRes = aiService.analyzeSpeechRelevance(latestTranscriptText, this.state.currentBill);
+    const sessionConfig = sessionService.getConfig();
+    const activeBill = sessionConfig.current_topic || this.state.currentBill;
+    const agendaTopics = sessionConfig.topics;
+
+    const agendaRes = aiService.analyzeSpeechRelevance(latestTranscriptText, activeBill, agendaTopics);
     const emotionRes = aiService.analyzeEmotion(latestTranscriptText, this.state.audioNoiseDb);
     const offensiveRes = aiService.analyzeOffensive(latestTranscriptText);
     const hasWellRush = Object.values(this.state.seatMovementStates).some((s) => s.movementStatus.includes("Well Rush"));
@@ -383,7 +391,16 @@ export class TelemetryService {
     };
 
     if (isLiveActive && this.state.activeSpeakerId) {
-      this.evaluateRules(aiOutput, activeMember, clock.memberSeconds[activeMember.member_id] ?? speakingTime, nowStr, emotionRes, hasWellRush);
+      this.evaluateRules(
+        aiOutput,
+        activeMember,
+        clock.memberSeconds[activeMember.member_id] ?? speakingTime,
+        nowStr,
+        emotionRes,
+        hasWellRush,
+        agendaRes.isOffTopic,
+        latestTranscriptId
+      );
     }
 
     const alerts = alertRepository.getCachedAlerts();
@@ -410,7 +427,7 @@ export class TelemetryService {
       previous_speaker_id: this.state.previousSpeakerId,
       session_duration_seconds: elapsedSec,
       session_duration_formatted: `${hours}:${minutes}:${seconds}`,
-      current_bill: sessionService.getConfig().current_topic || this.state.currentBill,
+      current_bill: activeBill,
       active_speaker: this.state.isActive && this.state.activeSpeakerId ? activeMember : undefined,
       emergency_requests: emergencyRequests,
       speaking_requests: this.state.speakingRequests,
@@ -433,9 +450,9 @@ export class TelemetryService {
       suspension_recommendations: recommendations,
       recent_transcripts: recentTranscripts,
       national_development_summary: aiService.generateLiveSummary(
-        this.state.currentBill,
+        activeBill,
         recentTranscripts,
-        sessionService.getConfig().topics
+        agendaTopics
       ),
       ai_modules_health: {
         speech_recognition: "ACTIVE",
@@ -450,8 +467,21 @@ export class TelemetryService {
     };
   }
 
-  private evaluateRules(aiOutput: any, activeMember: MemberEntity, speakingTime: number, nowStr: string, emotionRes: any, hasWellRush: boolean) {
+  private evaluateRules(
+    aiOutput: any,
+    activeMember: MemberEntity,
+    speakingTime: number,
+    nowStr: string,
+    emotionRes: any,
+    hasWellRush: boolean,
+    isOffTopic: boolean,
+    latestTranscriptId: string
+  ) {
     const warningTime = (activeMember.allocated_time_seconds || 300) * 0.85;
+    const isFreshTranscript = Boolean(latestTranscriptId && latestTranscriptId !== this.lastEvaluatedTranscriptId);
+    if (isFreshTranscript) {
+      this.lastEvaluatedTranscriptId = latestTranscriptId;
+    }
 
     // An active emergency must not be re-broadcast every tick; only fire once
     // until it is acknowledged/reset.
@@ -477,7 +507,7 @@ export class TelemetryService {
       });
     }
 
-    if (aiOutput.offensive && (Boolean(aiOutput.transcript?.trim()) || this.state.forcedEvent === "OFFENSIVE") && !this.shouldThrottle("RULE_5_OFFENSIVE_LANGUAGE", 30000)) {
+    if (aiOutput.offensive && ((isFreshTranscript && Boolean(aiOutput.transcript?.trim())) || this.state.forcedEvent === "OFFENSIVE") && !this.shouldThrottle("RULE_5_OFFENSIVE_LANGUAGE", 30000)) {
       const alertId = `ALT-OFF-${Date.now()}`;
       const wordList = aiOutput.flagged_words.length > 0 ? ` ('${aiOutput.flagged_words.join(", ")}')` : "";
       alertRepository.save({
@@ -499,7 +529,7 @@ export class TelemetryService {
       this.recordDisciplinaryEvent(activeMember, alertId, "OFFENSIVE_LANGUAGE", 10);
     }
 
-    if (aiOutput.transcript?.trim() && aiOutput.agenda_relevance < (rulesConfig?.thresholds?.agenda_similarity_min || 0.38) && speakingTime > 30 && !this.shouldThrottle("RULE_3_OFF_TOPIC", 30000)) {
+    if (isFreshTranscript && aiOutput.transcript?.trim() && isOffTopic && speakingTime > 30 && !this.shouldThrottle("RULE_3_OFF_TOPIC", 30000)) {
       const alertId = `ALT-TOP-${Date.now()}`;
       const relPct = Math.round(aiOutput.agenda_relevance * 100);
       alertRepository.save({
@@ -521,7 +551,7 @@ export class TelemetryService {
       this.recordDisciplinaryEvent(activeMember, alertId, "OFF_TOPIC_SPEECH", 10);
     }
 
-    if (emotionRes.isHeated && aiOutput.transcript?.trim() && !this.shouldThrottle("RULE_4_HEATED_DEBATE", 30000)) {
+    if (emotionRes.isHeated && ((isFreshTranscript && Boolean(aiOutput.transcript?.trim())) || this.state.forcedEvent === "HEATED") && !this.shouldThrottle("RULE_4_HEATED_DEBATE", 30000)) {
       const alertId = `ALT-EMT-${Date.now()}`;
       alertRepository.save({
         alert_id: alertId,
@@ -543,8 +573,13 @@ export class TelemetryService {
     }
 
     const highNoise = aiOutput.noise_level >= (rulesConfig?.thresholds?.noise_high_db || 82);
-    if (!highNoise) this.state.noiseEpisodeStage = 0;
-    if (highNoise && this.state.noiseEpisodeStage === 0) {
+    if (!highNoise) {
+      this.consecutiveHighNoiseTicks = 0;
+      this.state.noiseEpisodeStage = 0;
+    } else {
+      this.consecutiveHighNoiseTicks += 1;
+    }
+    if (highNoise && this.state.noiseEpisodeStage === 0 && (this.consecutiveHighNoiseTicks >= 3 || this.state.forcedEvent === "HIGH_NOISE")) {
       this.state.noiseEpisodeStage = 1;
       const alertId = `ALT-NSE-W-${Date.now()}`;
       alertRepository.save({
@@ -564,7 +599,7 @@ export class TelemetryService {
         status: "ACTIVE"
       });
       this.recordDisciplinaryEvent(activeMember, alertId, "NOISE_WARNING", 5);
-    } else if (highNoise && this.state.noiseEpisodeStage === 1) {
+    } else if (highNoise && this.state.noiseEpisodeStage === 1 && this.consecutiveHighNoiseTicks >= 8) {
       this.state.noiseEpisodeStage = 2;
       const alertId = `ALT-NSE-V-${Date.now()}`;
       alertRepository.save({

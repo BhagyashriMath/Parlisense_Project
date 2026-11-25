@@ -57,10 +57,8 @@ class OffensiveLanguageDetector:
 
         probabilities = self.model.predict_proba(text)
         ml_probability = probabilities.get("offensive", 0.0)
-        is_offensive = len(flagged) > 0 or ml_probability >= 0.65
+        is_offensive = len(flagged) > 0
         score = min(1.0, len(flagged) * 0.45) if is_offensive else 0.02
-        if not flagged and is_offensive:
-            score = ml_probability
         confidence = 0.95 if is_offensive else 0.99
 
         return {

@@ -42,8 +42,8 @@ logger = logging.getLogger("agenda_sbert")
 # ── Thresholds ────────────────────────────────────────────────────────────────
 RELEVANT_THRESHOLD          = 0.55   # >= RELEVANT
 PARTIAL_THRESHOLD           = 0.35   # >= PARTIAL, < RELEVANT
-# Alert fires when rolling average < PARTIAL_THRESHOLD for this many windows
-CONSECUTIVE_LOW_REQUIRED    = 2
+# Alert fires when rolling average < threshold for this many substantial windows
+CONSECUTIVE_LOW_REQUIRED    = 3
 WINDOW_SIZE                 = 3      # sentences to average
 ALERT_COOLDOWN_SECONDS      = 60     # min gap between alerts per session
 
@@ -176,6 +176,24 @@ class AgendaRelevanceDetector:
         if agenda_text and agenda_text != self.agenda_text:
             self.set_agenda(agenda_text)
 
+        # Short conversational phrases (< 5 content words) shouldn't drag down
+        # the rolling off-topic detector or fire off-topic alerts.
+        content_tokens = self._tokenize(transcript)
+        if len(content_tokens) < 5:
+            score = self._similarity(transcript, agenda_text or self.agenda_text or "parliamentary legislation")
+            score = max(score, 0.55)
+            return {
+                "score":         round(score, 3),
+                "percentage":    round(score * 100, 1),
+                "category":      "RELEVANT",
+                "label":         "Relevant",
+                "fire_alert":    False,
+                "alert_message": "",
+                "backend":       self.backend,
+                "rolling_avg":   round(sum(self.window) / len(self.window), 3) if self.window else round(score, 3),
+                "rolling_pct":   round((sum(self.window) / len(self.window)) * 100, 1) if self.window else round(score * 100, 1),
+            }
+
         # Compute similarity
         score = self._similarity(transcript, agenda_text or self.agenda_text or "parliamentary legislation")
 
@@ -193,7 +211,7 @@ class AgendaRelevanceDetector:
         now           = time.time()
 
         # Use backend-aware alert threshold
-        alert_threshold = PARTIAL_THRESHOLD if self.backend == "SBERT" else 0.08
+        alert_threshold = PARTIAL_THRESHOLD if self.backend == "SBERT" else 0.06
 
         if rolling_avg < alert_threshold:
             self.consecutive_low += 1
