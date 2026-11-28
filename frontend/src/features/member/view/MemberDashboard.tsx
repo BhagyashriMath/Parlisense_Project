@@ -17,6 +17,7 @@ export function MemberDashboard() {
     isQuotaExhausted, timePercent, isWarningZone, relevancePct,
     overallScore, pos, neg, myExitRequest, exitApprovedModalOpen,
     setExitApprovedModalOpen, setEmergencyModalOpen, setEmergencyType,
+    isSubmittingEmergency, emergencyError, setEmergencyError, localPendingEmergency,
     handleEmergencySubmit, openScorecard, openReport, isDeskReviewMode,
     setIsDeskReviewMode, logout
   } = useMemberViewModel();
@@ -144,11 +145,18 @@ export function MemberDashboard() {
             </button>
           )}
           <button
-            onClick={() => myExitRequest?.status === "APPROVED" ? setExitApprovedModalOpen(true) : setEmergencyModalOpen(true)}
-            disabled={myExitRequest?.status === "PENDING"}
+            onClick={() => {
+              if (myExitRequest?.status === "APPROVED") {
+                setExitApprovedModalOpen(true);
+              } else {
+                setEmergencyError(null);
+                setEmergencyModalOpen(true);
+              }
+            }}
+            disabled={myExitRequest?.status === "PENDING" || localPendingEmergency}
             className="px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             style={{ background: "#fef2f2", border: "1px solid #fca5a5", color: "#dc2626" }}>
-            ⚠ {myExitRequest?.status === "PENDING" ? "Pending…" : myExitRequest?.status === "APPROVED" ? "Approved ✓" : "Emergency"}
+            ⚠ {(myExitRequest?.status === "PENDING" || localPendingEmergency) ? "Pending…" : myExitRequest?.status === "APPROVED" ? "Approved ✓" : "Emergency"}
           </button>
           <button onClick={() => openScorecard(currentMember.member_id)}
             className="px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
@@ -296,10 +304,15 @@ export function MemberDashboard() {
       {/* Modals */}
       <EmergencyExitModal
         isOpen={emergencyModalOpen}
-        onClose={() => setEmergencyModalOpen(false)}
+        onClose={() => {
+          setEmergencyError(null);
+          setEmergencyModalOpen(false);
+        }}
         emergencyType={emergencyType}
         onEmergencyTypeChange={setEmergencyType}
         onSubmit={handleEmergencySubmit}
+        isSubmitting={isSubmittingEmergency}
+        error={emergencyError}
       />
       <EmergencyExitApprovedModal
         isOpen={exitApprovedModalOpen || (sessionActive && myExitRequest?.status === "APPROVED")}

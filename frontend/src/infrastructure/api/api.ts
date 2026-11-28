@@ -342,10 +342,14 @@ export async function triggerEmergency(source: string = "Dashboard Trigger"): Pr
 
 export async function requestEmergencyExit(memberId: string, reason: string): Promise<{ status: string; request: EmergencyExitRequest }> {
   const res = await fetch(`${API_BASE}/api/emergency/requests`, {
-    method: "POST", headers: { "Content-Type": "application/json" },
+    method: "POST",
+    headers: authHeaders(true),
     body: JSON.stringify({ member_id: memberId, reason })
   });
-  if (!res.ok) throw new Error("Failed to request emergency exit");
+  if (!res.ok) {
+    const err = await res.json().catch(() => null);
+    throw new Error(err?.error || "Failed to request emergency exit");
+  }
   return res.json();
 }
 
@@ -353,10 +357,13 @@ export async function decideEmergencyExit(requestId: string, approved: boolean, 
   const status = approved ? "APPROVED" : "REJECTED";
   const res = await fetch(`${API_BASE}/api/emergency/requests/${requestId}/decision`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders(true),
     body: JSON.stringify({ status, approved, decided_by: decidedBy })
   });
-  if (!res.ok) throw new Error("Failed to decide emergency exit request");
+  if (!res.ok) {
+    const err = await res.json().catch(() => null);
+    throw new Error(err?.error || "Failed to decide emergency exit request");
+  }
   return res.json();
 }
 

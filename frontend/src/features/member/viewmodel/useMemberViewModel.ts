@@ -26,6 +26,9 @@ export function useMemberViewModel() {
   const [scorecard, setScorecard] = useState<MemberScorecard | null>(null);
   const [emergencyModalOpen, setEmergencyModalOpen] = useState(false);
   const [emergencyType, setEmergencyType] = useState("Medical Emergency at Desk");
+  const [isSubmittingEmergency, setIsSubmittingEmergency] = useState(false);
+  const [emergencyError, setEmergencyError] = useState<string | null>(null);
+  const [localPendingEmergency, setLocalPendingEmergency] = useState(false);
   const [notifications, setNotifications] = useState<MemberNotification[]>([]);
   const [isSuspended, setIsSuspended] = useState(false);
   const [cameraView, setCameraView] = useState<MemberCameraView>("SELF");
@@ -424,22 +427,37 @@ export function useMemberViewModel() {
       (scorecard?.statistics?.interruptions || 0) +
       (scorecard?.statistics?.offensive_incidents || 0);
 
-  const handleEmergencySubmit = async () => {
+  const handleEmergencySubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (isSubmittingEmergency) return;
+    setIsSubmittingEmergency(true);
+    setEmergencyError(null);
     try {
       await requestEmergencyExit(currentMember.member_id, emergencyType);
+      setLocalPendingEmergency(true);
       setEmergencyModalOpen(false);
       pushNotif({
         type: "ALERT",
         alert_level: 2,
         title: `Exit Request Dispatched: ${emergencyType}`,
+        description: "Transmitted to the Hon. Speaker for approval.",
         member_audio_message:
           "Your emergency exit request has been transmitted to the Hon. Speaker. Please await approval.",
         severity: "HIGH"
       });
-    } catch (e) {
-      console.error(e);
+    } catch (err: any) {
+      console.error(err);
+      setEmergencyError(err?.message || "Could not transmit emergency request. Please try again.");
+    } finally {
+      setIsSubmittingEmergency(false);
     }
   };
+
+  useEffect(() => {
+    if (myExitRequest && myExitRequest.status !== "PENDING") {
+      setLocalPendingEmergency(false);
+    }
+  }, [myExitRequest?.status]);
 
   return {
     telemetry,
@@ -478,6 +496,10 @@ export function useMemberViewModel() {
     setSelectedMemberId,
     setEmergencyModalOpen,
     setEmergencyType,
+    isSubmittingEmergency,
+    emergencyError,
+    setEmergencyError,
+    localPendingEmergency,
     setExitApprovedModalOpen,
     setCameraView,
     handleEmergencySubmit,

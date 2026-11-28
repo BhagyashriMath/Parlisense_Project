@@ -70,8 +70,8 @@ export class EmergencyController {
     });
 
     await auditRepository.log("EMERGENCY_EXIT_REQUESTED", { member_id, reason });
-    telemetryService.broadcast();
-    res.status(201).json(created);
+    await telemetryService.broadcast();
+    res.status(201).json({ ...created, request: created });
   }
 
   async decideRequest(req: Request, res: Response): Promise<void> {

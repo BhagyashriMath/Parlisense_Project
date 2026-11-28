@@ -430,10 +430,32 @@ export function useSpeakerViewModel() {
   const currentSessionId = telemetry?.session_id;
   const pendingEmergencyRequests = (telemetry?.emergency_requests || []).filter(
     (r) =>
-      r.status === "PENDING" &&
+      (r.status || "").toUpperCase() === "PENDING" &&
       (!currentSessionId || !r.session_id || r.session_id === currentSessionId) &&
       !decidedEmergencyIds.has(r.id || (r as any).request_id)
   );
+
+  // Surface new pending emergency exit requests immediately in Speaker notifications + audio
+  useEffect(() => {
+    pendingEmergencyRequests.forEach((req: any) => {
+      const reqId = req.id || req.request_id;
+      const key = `emg-req-${reqId}`;
+      if (!seenIds.current.has(key)) {
+        seenIds.current.add(key);
+        const memberName = req.member_name || "Hon. Member";
+        const seatId = req.seat_id || "—";
+        const reason = req.reason || req.reason_type || "Urgent departure requested";
+        pushNotif({
+          type: "EMERGENCY",
+          title: `🚨 Emergency Exit Request — ${memberName} (${seatId})`,
+          description: `Reason: ${reason}. Approve or deny from the Emergency Exit panel.`,
+          memberName,
+          seatId,
+          severity: "CRITICAL"
+        });
+      }
+    });
+  }, [telemetry?.emergency_requests, decidedEmergencyIds]);
   const speakingRequests = telemetry?.speaking_requests || [];
   const pendingRaisedHands = speakingRequests.filter((r) => r.member_id !== currentSpeakerId);
 

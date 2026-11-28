@@ -10,6 +10,8 @@ interface EmergencyExitModalProps {
   emergencyType: string;
   onEmergencyTypeChange: (type: string) => void;
   onSubmit: (e: React.FormEvent) => void;
+  isSubmitting?: boolean;
+  error?: string | null;
 }
 
 export const EmergencyExitModal: React.FC<EmergencyExitModalProps> = ({
@@ -17,7 +19,9 @@ export const EmergencyExitModal: React.FC<EmergencyExitModalProps> = ({
   onClose,
   emergencyType,
   onEmergencyTypeChange,
-  onSubmit
+  onSubmit,
+  isSubmitting = false,
+  error = null
 }) => {
   return (
     <Modal
@@ -32,7 +36,13 @@ export const EmergencyExitModal: React.FC<EmergencyExitModalProps> = ({
       }
       subtitle="Submits an immediate formal request to the Hon. Speaker for authorized leave."
     >
-      <form onSubmit={onSubmit} className="space-y-4">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          onSubmit(e);
+        }}
+        className="space-y-4"
+      >
         <Select
           label="Select Legitimate Cause / Emergency Category"
           value={emergencyType}
@@ -44,16 +54,22 @@ export const EmergencyExitModal: React.FC<EmergencyExitModalProps> = ({
           <option value="Personal Physical Distress">Personal Physical Distress</option>
         </Select>
 
+        {error && (
+          <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-semibold">
+            {error}
+          </div>
+        )}
+
         <p className="text-[11px] text-gray-500 leading-relaxed">
           Your request will be prioritized on the Presiding Officer's console. If approved, you will be excused from chamber quorum counting for the duration.
         </p>
 
         <div className="flex justify-end gap-2 pt-3 border-t border-gray-200">
-          <Button type="button" variant="secondary" size="sm" onClick={onClose}>
+          <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={isSubmitting}>
             Cancel
           </Button>
-          <Button type="submit" variant="gold" size="sm">
-            Transmit Request to Speaker
+          <Button type="submit" variant="gold" size="sm" isLoading={isSubmitting} disabled={isSubmitting}>
+            {isSubmitting ? "Transmitting…" : "Transmit Request to Speaker"}
           </Button>
         </div>
       </form>

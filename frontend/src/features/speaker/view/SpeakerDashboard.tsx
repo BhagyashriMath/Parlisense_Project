@@ -244,6 +244,40 @@ export function SpeakerDashboard() {
         </div>
       )}
 
+      {/* high-visibility emergency exit request banner */}
+      {pendingEmergencyRequests.length > 0 && (
+        <div className="flex-shrink-0 bg-amber-50 border-2 border-amber-400 rounded-xl px-4 py-2 flex items-center justify-between gap-3 text-xs shadow-sm">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0 animate-pulse" />
+            <span className="font-bold text-amber-900 truncate">
+              🚨 Emergency Exit Request from {pendingEmergencyRequests[0].member_name || "Hon. Member"} ({pendingEmergencyRequests[0].seat_id || "—"}): {pendingEmergencyRequests[0].reason || "Urgent departure"}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            <button
+              onClick={() => handleEmergencyDecision(
+                pendingEmergencyRequests[0].id || (pendingEmergencyRequests[0] as any).request_id,
+                true,
+                pendingEmergencyRequests[0].member_name || "Hon. Member"
+              )}
+              className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+            >
+              Allow Exit
+            </button>
+            <button
+              onClick={() => handleEmergencyDecision(
+                pendingEmergencyRequests[0].id || (pendingEmergencyRequests[0] as any).request_id,
+                false,
+                pendingEmergencyRequests[0].member_name || "Hon. Member"
+              )}
+              className="px-3 py-1 rounded-lg bg-red-50 hover:bg-red-100 border border-red-300 text-red-700 text-xs font-bold cursor-pointer"
+            >
+              Deny
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* ═══════════════════════════════════════════════════════
           MAIN GRID: camera | transcript | alerts | hands+roster
           ═══════════════════════════════════════════════════════ */}
